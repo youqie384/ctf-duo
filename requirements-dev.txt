@@ -1,0 +1,3 @@
+# 主机侧开发/测试依赖。运行时工具（target_alias / output-preview / state-summary /
+# coop_state / prompts）均为 Python stdlib；coop_mcp 需要的 `mcp` 由 VulnClaw venv 提供。
+pytest>=7.0

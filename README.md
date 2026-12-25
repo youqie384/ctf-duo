@@ -8,10 +8,11 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-19%20passed-brightgreen.svg)](工具/vulnclaw-coop/tests)
+[![tests](https://github.com/youqie384/ctf-duo/actions/workflows/tests.yml/badge.svg)](https://github.com/youqie384/ctf-duo/actions/workflows/tests.yml)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/youqie384/ctf-duo/pulls)
 
 [快速开始](#-快速开始) ·
+[完整搭建 SETUP.md](SETUP.md) ·
 [工作原理](#-工作原理) ·
 [仓库结构](#-仓库结构) ·
 [核心机制](#-核心机制) ·
@@ -30,6 +31,11 @@
 - **控制面** —— `vulnclaw-output/<run>/` 下的 JSON / JSONL 文件与 evidence 目录，双方可审计，人工也可直接读。
 
 > ⚠️ **授权声明**：本项目仅用于**已获授权的目标**与 CTF / 练习环境。使用者须自行确认授权，并遵守当地法律法规与平台规则。请勿用于未授权目标。
+
+> 📦 **开箱即用程度（请先读）**：本仓库提供的是**协作编排层 + 方法论 + 执行工具适配**，它依赖若干外部组件才能完整运行。
+> 其中 **VulnClaw 执行器必需**（PyPI 公开）；**HexStrike 需自建 Kali VM**；pwn-mcp / rea 代理已随仓库提供，但各自依赖公开工具与可选引擎。
+> 哪些必装、哪些可选、不装会怎样、以及每一步怎么搭——见 **[SETUP.md](SETUP.md)** 的「依赖分级」与分步指南。
+> 只想先验证闭环：VulnClaw + 本仓库 + heuristic 兜底脑 + 本地 fixture 即可（无需 Claude / Kali）。
 
 ## ✨ 特性
 
@@ -66,7 +72,15 @@
 ```
 .
 ├── CLAUDE.md / AGENTS.md      链路用法、执行标准、边界、已知坑（常驻指令）
+├── SETUP.md                   从零搭建完整环境的分步指南（依赖分级 + 降级路径）
+├── CHANGELOG.md               版本变更记录
 ├── kali.sh                    Kali VM 统一入口（libvirt 自动开机 / 找 IP / SSH）
+├── config/
+│   └── vulnclaw.config.example.yaml   VulnClaw MCP 配置模板（占位符 + 网络命名空间说明）
+├── mcp/                       执行工具适配层（随仓库提供）
+│   ├── hexstrike-mcp/         HexStrike 压缩代理（4 元工具路由 Kali VM 内 150 工具）
+│   ├── rea-mcp/               REA 白名单代理 + tools.json
+│   └── pwn-mcp/               ctf-debugger 源码（Pwn 调试，路径无关启动器）
 ├── 工具/
 │   ├── vulnclaw-coop/         协作编排器 coop-run + 状态层 + MCP + prompts + 安装器 + fixtures + tests
 │   ├── vulnclaw-bridge/       单次桥接 vulnclaw-run + 摘要采集 + TOOLS.md
@@ -77,11 +91,15 @@
 ├── .agents/skills/            25 个技能（vulnclaw-bridge + redteam 套件 + ctf2-web）
 ├── .agents/rules/             5 条规则（engagement / preflight / lab-authorization / delegation / redteam）
 ├── .claude/settings.json      Claude Code 权限白名单；skills/ 为 .agents/skills 的符号链接
+├── .github/workflows/tests.yml  CI（Python 3.10 / 3.12 跑 coop 单测）
+├── requirements-dev.txt       主机侧测试依赖
 ├── vulnclaw-output/           运行产物与控制面（运行时生成，不入库）
 └── 01-报告/ 02-截图/ 03-资产测绘/ 04-证据/ 05-复现脚本/
 ```
 
 ## 🔧 环境依赖
+
+> 完整的依赖分级（必需 / 推荐 / 可选）、获取方式与逐步搭建见 **[SETUP.md](SETUP.md)**。下表仅为概览。
 
 | 依赖 | 说明 |
 |---|---|
@@ -93,6 +111,8 @@
 | **红队工具**（可选） | 部分技能引用 `$DSH_HOME` / `~/.dsh/redteam/toolkit/` 下的二进制，按本机路径调整 |
 
 ## 🚀 快速开始
+
+> 前置：已按 [SETUP.md](SETUP.md) 装好 VulnClaw（必需）并按需配置 MCP。下面演示最小闭环（本地 fixture）。
 
 ```bash
 git clone https://github.com/youqie384/ctf-duo.git

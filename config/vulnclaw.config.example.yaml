@@ -1,0 +1,141 @@
+# VulnClaw MCP 配置模板（CTF Duo）
+# ------------------------------------------------------------------
+# 用法：把下面 mcp.servers 里需要的条目合并进你的 ~/.vulnclaw/config.yaml。
+#   - 首次运行 `vulnclaw` 会生成默认 config.yaml；本模板只覆盖 MCP 部分。
+#   - `coop` 条目通常由 `工具/vulnclaw-coop/install_coop.py` 自动写入/自愈，无需手改。
+#
+# 占位符（务必替换成你的真实路径）：
+#   <REPO>      本仓库克隆路径，例如 /home/you/ctf-duo
+#   <VENV_PY>   VulnClaw 虚拟env 的 python，例如 /home/you/.local/venvs/vulnclaw/bin/python
+#   <NODE>      node 可执行文件（建议 >= 20），例如 /usr/bin/node
+#
+# 网络命名空间提醒：hexstrike / pwn-mcp 在 Kali VM 内执行，VM 的 127.0.0.1 是 VM 自己；
+# 主机本地服务请用 fetch / 主机命令。详见 SETUP.md。
+
+mcp:
+  servers:
+
+    # ── 协作控制面（install_coop.py 自动管理）──────────────────────────
+    coop:
+      description: Cooperative control plane for the Claude <-> VulnClaw loop (coop_* tools)
+      enabled: true
+      name: coop
+      priority: 0
+      transport:
+        type: stdio
+        command: "<VENV_PY>"
+        args:
+          - "<REPO>/工具/vulnclaw-coop/coop_mcp.py"
+        env:
+          VULNCLAW_COOP_POINTER: "<REPO>/vulnclaw-output/.coop_active.json"
+        startup_timeout: 30000
+        tool_timeout: 300000
+
+    # ── 基础公开工具 ─────────────────────────────────────────────────
+    fetch:
+      description: HTTP request tool for API testing & web interaction
+      enabled: true
+      name: fetch
+      priority: 0
+      transport:
+        type: stdio
+        command: uvx                 # 需先安装 uv：https://docs.astral.sh/uv/
+        args: [mcp-server-fetch]
+        startup_timeout: 30000
+        tool_timeout: 300000
+
+    memory:
+      description: Context memory & session state persistence
+      enabled: true
+      name: memory
+      priority: 0
+      transport:
+        type: stdio
+        command: npx
+        args: [-y, "@modelcontextprotocol/server-memory"]
+        startup_timeout: 30000
+        tool_timeout: 300000
+
+    # ── HexStrike（Kali VM 内 150 个渗透工具的压缩代理）─────────────────
+    # 前置：Kali VM 里已装好并运行 HexStrike server（默认 :8888），SSH 别名 kali-vm 可达。
+    hexstrike:
+      description: HexStrike AI compact proxy (hs_find_tools / hs_call / hs_exec / hs_health)
+      enabled: true
+      name: hexstrike
+      priority: 1
+      transport:
+        type: stdio
+        command: "<NODE>"
+        args:
+          - "<REPO>/mcp/hexstrike-mcp/proxy.mjs"
+        env:
+          HS_SSH_HOST: kali-vm                  # ~/.ssh/config 别名
+          HS_SERVER: "http://127.0.0.1:8888"    # 在 Kali 内部解析
+          HS_MAX_OUTPUT: "60000"
+        startup_timeout: 30000
+        tool_timeout: 900000
+
+    # ── PWN-MCP / ctf-debugger（Pwn 调试，SSH 到靶机操控 GDB）────────────
+    # 前置：在 <REPO>/mcp/pwn-mcp 下建 venv 并 `pip install -e .`（见 SETUP.md）。
+    pwn-mcp:
+      description: CTF Pwn debugging platform (ssh_* / gdb_* / heap_* / ctf_*)
+      enabled: true
+      name: pwn-mcp
+      priority: 1
+      transport:
+        type: stdio
+        command: "<REPO>/mcp/pwn-mcp/run.sh"
+        args: []
+        env:
+          PWN_SSH_HOST: kali-vm
+        startup_timeout: 30000
+        tool_timeout: 300000
+
+    # ── REA（逆向工程，白名单代理）─────────────────────────────────────
+    # 前置：npm i -g rea-agents；按需配置 Ghidra/jadx/apktool/adb/pwntools 引擎。
+    rea:
+      description: REA reverse-engineering MCP (whitelist proxy)
+      enabled: true
+      name: rea
+      priority: 1
+      transport:
+        type: stdio
+        command: "<NODE>"
+        args:
+          - "<REPO>/mcp/rea-mcp/proxy.mjs"
+        env:
+          REA_BIN: rea
+          # 可选外部引擎（缺省时相关工具返回 provider_missing）：
+          # GHIDRA_INSTALL_DIR: /path/to/ghidra
+          # REA_PWNTOOLS_PYTHON: /path/to/pwntools-venv/bin/python
+          # REA_JADX_MCP_JAR: /path/to/jadx-headless-mcp-all.jar
+          # REA_APKTOOL_COMMAND: /path/to/apktool
+          # REA_ADB_PATH: /path/to/adb
+        startup_timeout: 30000
+        tool_timeout: 600000
+
+    # ── CyberChef（编解码/古典密码/哈希）───────────────────────────────
+    cyberchef-mcp:
+      description: CyberChef encode/decode/crypto operations
+      enabled: true
+      name: cyberchef-mcp
+      priority: 1
+      transport:
+        type: stdio
+        command: npx
+        args: [-y, cyberchef-mcp]
+        startup_timeout: 30000
+        tool_timeout: 300000
+
+    # ── SageMath（密码学数学计算）──────────────────────────────────────
+    sage-repl:
+      description: SageMath persistent REPL for crypto math
+      enabled: true
+      name: sage-repl
+      priority: 1
+      transport:
+        type: stdio
+        command: uvx
+        args: [mcp-sage, --directory, "<REPO>/vulnclaw-output"]
+        startup_timeout: 30000
+        tool_timeout: 300000
