@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Runtime artifacts / competition evidence (never publish)
+vulnclaw-output/*
+!vulnclaw-output/.gitkeep
+01-报告/*
+!01-报告/.gitkeep
+02-截图/*
+!02-截图/.gitkeep
+03-资产测绘/*
+!03-资产测绘/.gitkeep
+04-证据/*
+!04-证据/.gitkeep
+05-复现脚本/*
+!05-复现脚本/.gitkeep
+recipes.json
+.coop_active.json
+*.log
+
+# Local secrets
+.env

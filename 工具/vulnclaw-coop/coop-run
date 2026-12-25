@@ -1,0 +1,1539 @@
+#!/usr/bin/env python3
+"""Claude <-> VulnClaw cooperative solver loop.
+
+Claude (headless Claude Code) is the planner/judge. VulnClaw is the independent
+executor. They share a plain-file control plane under
+``vulnclaw-output/<run-name>/`` and talk through the ``coop_*`` MCP tools that
+VulnClaw loads at startup.
+
+Example::
+
+    ./工具/vulnclaw-coop/coop-run http://127.0.0.1:18091/ \
+      --goal "读取 /tmp/flag.txt 并给出 flag" \
+      --name coop-calc-1 \
+      --max-rounds 3 --max-steps 30
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(HERE))
+
+from coop_state import (  # noqa: E402
+    CoopStateError,
+    TERMINAL_STATUSES,
+    add_idea,
+    catalog_summary,
+    check_pointer_takeover,
+    clamp_idea_target,
+    clear_pointer_if_owner,
+    coop_contract,
+    ensure_run_dir,
+    list_findings,
+    list_ideas,
+    load_mission,
+    now_iso,
+    progress_summary,
+    read_json,
+    reset_executor_state,
+    update_idea,
+    write_json,
+    write_mission,
+    write_pointer,
+)
+from prompts import (  # noqa: E402
+    JUDGE_SCHEMA,
+    JUDGE_SYSTEM,
+    PLANNER_SCHEMA,
+    PLANNER_SYSTEM,
+    build_judge_prompt,
+    build_planner_prompt,
+)
+
+BRIDGE = ROOT / "工具" / "vulnclaw-bridge" / "vulnclaw-run"
+DEFAULT_RUNS_DIR = ROOT / "vulnclaw-output"
+
+
+class ClaudeCallError(RuntimeError):
+    """Claude headless call failed or returned unusable JSON."""
+
+
+def _raise_system_exit(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+# ── CLI ──────────────────────────────────────────────────────────────
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run the Claude planner/judge + VulnClaw executor cooperative loop."
+    )
+    parser.add_argument("target", help="target URL / host / IP")
+    parser.add_argument("--goal", default="", help="success condition in natural language")
+    parser.add_argument("--task", default="", help="original task description")
+    parser.add_argument("--task-file", help="read the original task from a file")
+    parser.add_argument("--name", help="run name (default coop-YYYYmmdd-HHMMSS)")
+    parser.add_argument("--mode", choices=["recon", "scan", "full"], default="full")
+    parser.add_argument("--scope", default="web", help="VulnClaw --scope (default web)")
+    parser.add_argument("--allow-actions", default="", help="override scenario actions")
+    parser.add_argument("--block-actions", default="")
+    parser.add_argument("--max-rounds", type=int, default=3)
+    parser.add_argument("--max-steps", type=int, default=30, help="VulnClaw steps per round")
+    parser.add_argument("--timeout", type=int, default=900, help="VulnClaw bridge timeout per round")
+    parser.add_argument("--planner", choices=["claude", "heuristic"], default="claude")
+    parser.add_argument("--judge", choices=["claude", "heuristic"], default="claude")
+    parser.add_argument("--claude-bin", default="claude")
+    parser.add_argument("--claude-model", default="")
+    parser.add_argument("--claude-timeout", type=int, default=180)
+    parser.add_argument(
+        "--fallback-heuristic",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="fall back to the deterministic planner/judge when Claude fails",
+    )
+    parser.add_argument(
+        "--executor",
+        default=str(BRIDGE),
+        help="executor command (default: vulnclaw-bridge/vulnclaw-run)",
+    )
+    parser.add_argument("--runs-dir", default=str(DEFAULT_RUNS_DIR))
+    parser.add_argument("--resume", action="store_true", help="continue an existing coop run")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="take over the singleton pointer even if another coop run is still running",
+    )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="rebuild final_report.md/json from an existing run without executing",
+    )
+    parser.add_argument("--markdown", action="store_true", help="print the final report markdown")
+    return parser.parse_args(argv)
+
+
+# ── generic helpers ──────────────────────────────────────────────────
+
+
+def _clip(value: Any, limit: int) -> str:
+    text = str(value or "").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _tail(text: str, limit: int = 1200) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[-limit:]
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    """Extract one JSON object from noisy output (string-aware brace scan)."""
+    if not text:
+        return None
+    cleaned = text.strip()
+    try:
+        data = json.loads(cleaned)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(cleaned)):
+        char = cleaned[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    data = json.loads(cleaned[start : index + 1])
+                    return data if isinstance(data, dict) else None
+                except Exception:
+                    return None
+    return None
+
+
+def unique_strings(items: list[Any], limit: int = 20) -> list[str]:
+    seen: set[str] = set()
+    output: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        output.append(text[:500])
+        if len(output) >= limit:
+            break
+    return output
+
+
+def extract_flags(texts: list[str]) -> list[str]:
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])"
+        r"(?:[A-Z][A-Z0-9_]{1,15}\{[^{}\s]{4,200}\}|flag\{[^{}\s]{4,200}\})"
+    )
+    found: list[str] = []
+    for text in texts:
+        # 证据里常见字面转义（如 `1\nFLAG{...}`）：还原后再匹配，
+        # 否则 lookbehind 会把 \n 的 n 当成词字符而漏掉 flag。
+        normalized = str(text or "").replace("\\n", "\n").replace("\\r", "\n")
+        for match in pattern.findall(normalized):
+            if match not in found:
+                found.append(match)
+    return found[:20]
+
+
+def copy_if_exists(source: Path, target: Path) -> bool:
+    try:
+        if source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+# ── Claude headless adapter ──────────────────────────────────────────
+
+
+def call_claude(
+    args: argparse.Namespace,
+    *,
+    system: str,
+    prompt: str,
+    schema: dict[str, Any],
+    purpose: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    command = [
+        args.claude_bin,
+        "-p",
+        "--bare",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+        "--json-schema",
+        json.dumps(schema, ensure_ascii=False),
+        "--system-prompt",
+        system,
+    ]
+    if args.claude_model:
+        command += ["--model", args.claude_model]
+
+    started = time.time()
+    try:
+        proc = subprocess.run(
+            command,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            cwd=str(ROOT),
+            timeout=args.claude_timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ClaudeCallError(f"claude {purpose} timed out after {args.claude_timeout}s") from exc
+    except FileNotFoundError as exc:
+        raise ClaudeCallError(f"claude binary not found: {args.claude_bin}") from exc
+
+    duration = round(time.time() - started, 2)
+    if proc.returncode != 0:
+        raise ClaudeCallError(
+            f"claude {purpose} exited {proc.returncode}: {_tail(proc.stderr, 800)}"
+        )
+    outer = extract_json_object(proc.stdout)
+    if outer is None:
+        raise ClaudeCallError(
+            f"claude {purpose} returned non-JSON stdout: {_tail(proc.stdout, 500)}"
+        )
+    if outer.get("is_error"):
+        raise ClaudeCallError(
+            f"claude {purpose} reported error: {_clip(outer.get('result'), 500)}"
+        )
+    structured = outer.get("structured_output")
+    if not isinstance(structured, dict):
+        result = outer.get("result")
+        if isinstance(result, dict):
+            structured = result
+        elif isinstance(result, str):
+            structured = extract_json_object(result)
+    if not isinstance(structured, dict):
+        raise ClaudeCallError(f"claude {purpose} returned no structured output")
+
+    meta = {
+        "backend": "claude",
+        "purpose": purpose,
+        "duration_sec": duration,
+        "session_id": outer.get("session_id"),
+        "total_cost_usd": outer.get("total_cost_usd"),
+        "model": (outer.get("modelUsage") or {}).keys() and list((outer.get("modelUsage") or {}).keys())[0] or "",
+    }
+    return structured, meta
+
+
+def validate_plan(plan: dict[str, Any]) -> None:
+    ideas = plan.get("ideas")
+    if not isinstance(ideas, list) or not ideas:
+        raise ClaudeCallError("planner returned no ideas")
+    for index, idea in enumerate(ideas):
+        if not isinstance(idea, dict):
+            raise ClaudeCallError(f"planner idea #{index} is not an object")
+        if not str(idea.get("title") or "").strip():
+            raise ClaudeCallError(f"planner idea #{index} has no title")
+
+
+def validate_judgement(judgement: dict[str, Any]) -> None:
+    for key in ("assessment", "goal_achieved", "continue_round", "new_ideas"):
+        if key not in judgement:
+            raise ClaudeCallError(f"judge output missing {key!r}")
+    if not isinstance(judgement.get("new_ideas"), list):
+        raise ClaudeCallError("judge new_ideas is not a list")
+    if not isinstance(judgement.get("goal_achieved"), bool):
+        raise ClaudeCallError("judge goal_achieved is not a boolean")
+    if not isinstance(judgement.get("continue_round"), bool):
+        raise ClaudeCallError("judge continue_round is not a boolean")
+
+
+# ── deterministic fallbacks ──────────────────────────────────────────
+
+
+def heuristic_plan(mission: dict[str, Any]) -> dict[str, Any]:
+    target = str(mission.get("target") or "")
+    goal = str(mission.get("goal") or "")
+    task = str(mission.get("task") or "")
+    lowered = f"{goal} {task}".lower()
+    wants_flag = "flag" in lowered or "答案" in lowered or "flag{" in lowered
+    success = ["确认目标上的可复现漏洞并记录证据"]
+    if wants_flag:
+        success.append("读取并给出 flag 内容")
+    success.append("给出可复现步骤与证据路径")
+    ideas = [
+        {
+            "title": "入口侦察：页面、响应头、注释与链接",
+            "hypothesis": "入口页面或响应头会暴露表单、参数、调试注释或隐藏路径。",
+            "approach": "获取根路径与常见文本文件，提取表单/查询参数/注释/链接；记录原始响应。",
+            "tool_hints": ["fetch", "http_probe_batch", "curl"],
+            "target": target,
+            "path": "/",
+            "method": "GET",
+            "params": {},
+            "success_signals": ["发现参数或表单", "发现注释中的路径/提示", "记录基线响应"],
+            "priority": 1,
+            "risk": "low",
+        },
+        {
+            "title": "端点与参数清单",
+            "hypothesis": "入口链接或 JS 会指向可测试的业务端点。",
+            "approach": "跟随页面链接，收集路径与参数；对每个候选端点做一次基线请求。",
+            "tool_hints": ["fetch", "katana", "python_execute"],
+            "target": target,
+            "path": "",
+            "method": "GET",
+            "params": {},
+            "success_signals": ["得到端点清单", "得到参数基线行为"],
+            "priority": 2,
+            "risk": "low",
+        },
+        {
+            "title": "参数行为差分测试",
+            "hypothesis": "参数可能被拼入 shell、SQL、模板或文件路径，存在注入/遍历面。",
+            "approach": "对基线请求发送类型错误、引号、分号、换行、路径穿越等最小对照，比较响应差异与耗时。",
+            "tool_hints": ["http_probe_batch", "python_execute", "commix", "sqlmap", "dalfox"],
+            "target": target,
+            "path": "",
+            "method": "GET",
+            "params": {},
+            "success_signals": ["响应出现命令/SQL 错误", "响应/耗时随载荷变化", "出现文件内容"],
+            "priority": 3,
+            "risk": "medium",
+        },
+        {
+            "title": "利用链推进并读取目标文件",
+            "hypothesis": "已出现注入信号时可进一步读取 flag 或执行命令。",
+            "approach": "基于差分结果选择最小利用载荷，读取任务指定文件或获取命令输出，记录可复现步骤。",
+            "tool_hints": ["python_execute", "shell_command", "fetch"],
+            "target": target,
+            "path": "",
+            "method": "GET",
+            "params": {},
+            "success_signals": ["命令输出可回显", "读到 flag 文件"],
+            "priority": 4,
+            "risk": "medium",
+        },
+    ]
+    return {
+        "task_understanding": f"在授权范围内测试 {target}，目标：{goal or task or '发现并验证漏洞'}",
+        "success_criteria": success,
+        "stop_conditions": [
+            "成功标准已由证据满足",
+            "达到最大轮次",
+            "没有可继续验证的路径",
+        ],
+        "ideas": ideas,
+    }
+
+
+def heuristic_judge(
+    mission: dict[str, Any],
+    *,
+    round_num: int,
+    ideas: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    summary: dict[str, Any],
+    run_dir: Path | None = None,
+) -> dict[str, Any]:
+    verified = [item for item in findings if item.get("verified")]
+    verified_flags = extract_flags(
+        [
+            f"{item.get('evidence') or ''} {item.get('title') or ''}"
+            for item in verified
+        ]
+    )
+    goal = str(mission.get("goal") or "")
+    wants_flag = "flag" in goal.lower() or "答案" in goal
+    # The deterministic fallback only accepts a verified finding; a bare flag
+    # string in a final answer is a claim, not evidence.
+    goal_achieved = bool(verified) and (bool(verified_flags) or not wants_flag)
+    if run_dir is not None:
+        # 与编排器 Retest 闸门同口径（含证据文件内容里的 flag），避免启发式
+        # 判断因转义文本/flag 只在证据文件里而漏判 goal_achieved。
+        goal_achieved = goal_evidence_grounded(run_dir, mission)
+
+    judgements = []
+    for idea in ideas:
+        status = str(idea.get("status") or "pending")
+        verdict = {
+            "confirmed": "confirmed",
+            "refuted": "refuted",
+            "blocked": "blocked",
+            "needs_claude": "needs_more_testing",
+            "in_progress": "needs_more_testing",
+            "pending": "not_tested",
+        }.get(status, "not_tested")
+        judgements.append(
+            {
+                "idea_id": idea.get("id"),
+                "verdict": verdict,
+                "reason": _clip(idea.get("result_summary"), 400) or f"executor status: {status}",
+            }
+        )
+
+    new_ideas: list[dict[str, Any]] = []
+    if not goal_achieved and not any(item.get("status") == "pending" for item in ideas):
+        new_ideas.append(
+            {
+                "title": "扩大已验证信号的利用面",
+                "hypothesis": "当前观测到的行为可能还有未测试的编码、方法或参数变体。",
+                "approach": "基于已有观测选择最接近成功的信号，测试替代编码/方法/参数组合，保持最小验证。",
+                "tool_hints": ["http_probe_batch", "python_execute"],
+                "target": mission.get("target"),
+                "path": "",
+                "method": "GET",
+                "params": {},
+                "success_signals": ["出现与基线不同的响应", "确认可利用行为"],
+                "priority": 3,
+                "risk": "medium",
+            }
+        )
+
+    if goal_achieved:
+        assessment = "存在已确认且有证据支持的 finding，成功标准已满足。"
+        stop_reason = "goal_achieved"
+    elif new_ideas:
+        assessment = "本轮尚未满足成功标准，已根据现有证据补充后续思路。"
+        stop_reason = ""
+    else:
+        assessment = "本轮尚未满足成功标准，队列中仍有未完成思路。"
+        stop_reason = ""
+
+    return {
+        "assessment": assessment,
+        "confirmed_facts": unique_strings(
+            [str(item.get("title") or "") for item in verified]
+            + [str(item.get("summary") or "") for item in observations[-5:]]
+        ),
+        "rejected_claims": [],
+        "idea_judgements": judgements,
+        "new_ideas": new_ideas,
+        "goal_achieved": goal_achieved,
+        "continue_round": (not goal_achieved) and round_num < 99,
+        "stop_reason": stop_reason,
+        "next_brief": "继续处理剩余 pending idea；优先验证与 flag/利用链最接近的信号。",
+    }
+
+
+# ── planning / judging / applying ────────────────────────────────────
+
+
+def run_planner(
+    args: argparse.Namespace,
+    mission: dict[str, Any],
+    *,
+    prior_context: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if args.planner == "heuristic":
+        return heuristic_plan(mission), {"backend": "heuristic"}
+    prompt = build_planner_prompt(
+        mission,
+        prior_context=prior_context,
+        tool_summary=catalog_summary(),
+    )
+    try:
+        plan, meta = call_claude(
+            args,
+            system=PLANNER_SYSTEM,
+            prompt=prompt,
+            schema=PLANNER_SCHEMA,
+            purpose="planner",
+        )
+        validate_plan(plan)
+        return plan, meta
+    except Exception as exc:  # noqa: BLE001
+        if not args.fallback_heuristic:
+            raise
+        print(f"[coop] Claude planner 失败，降级 heuristic：{exc}", file=sys.stderr)
+        plan = heuristic_plan(mission)
+        return plan, {"backend": "heuristic-fallback", "error": str(exc)}
+
+
+def run_judge(
+    args: argparse.Namespace,
+    mission: dict[str, Any],
+    *,
+    round_num: int,
+    ideas: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    summary: dict[str, Any],
+    previous_feedback: dict[str, Any] | None,
+    run_dir: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if args.judge == "heuristic":
+        return (
+            heuristic_judge(
+                mission,
+                round_num=round_num,
+                ideas=ideas,
+                findings=findings,
+                observations=observations,
+                summary=summary,
+                run_dir=run_dir,
+            ),
+            {"backend": "heuristic"},
+        )
+    prompt = build_judge_prompt(
+        mission,
+        round_num=round_num,
+        ideas=ideas,
+        findings=findings,
+        observations=observations,
+        summary=summary,
+        previous_feedback=previous_feedback,
+    )
+    try:
+        judgement, meta = call_claude(
+            args,
+            system=JUDGE_SYSTEM,
+            prompt=prompt,
+            schema=JUDGE_SCHEMA,
+            purpose="judge",
+        )
+        validate_judgement(judgement)
+        return judgement, meta
+    except Exception as exc:  # noqa: BLE001
+        if not args.fallback_heuristic:
+            raise
+        print(f"[coop] Claude judge 失败，降级 heuristic：{exc}", file=sys.stderr)
+        judgement = heuristic_judge(
+            mission,
+            round_num=round_num,
+            ideas=ideas,
+            findings=findings,
+            observations=observations,
+            summary=summary,
+            run_dir=run_dir,
+        )
+        return judgement, {"backend": "heuristic-fallback", "error": str(exc)}
+
+
+def apply_plan(
+    run_dir: Path,
+    mission: dict[str, Any],
+    plan: dict[str, Any],
+    round_num: int,
+    *,
+    created_by: str = "claude",
+) -> list[dict[str, Any]]:
+    if plan.get("task_understanding"):
+        mission["task_understanding"] = _clip(plan.get("task_understanding"), 2000)
+    criteria = plan.get("success_criteria")
+    if isinstance(criteria, list) and criteria:
+        mission["success_criteria"] = unique_strings(criteria)
+    stop_conditions = plan.get("stop_conditions")
+    if isinstance(stop_conditions, list) and stop_conditions:
+        mission["stop_conditions"] = unique_strings(stop_conditions)
+    mission["updated_at"] = now_iso()
+    write_mission(run_dir, mission)
+
+    added: list[dict[str, Any]] = []
+    for raw in plan.get("ideas") or []:
+        if not isinstance(raw, dict):
+            continue
+        target, clamped = clamp_idea_target(raw.get("target"), mission.get("target"))
+        if clamped:
+            print(
+                f"[warn] idea target {raw.get('target')!r} outside mission target; "
+                f"clamped to {target!r}",
+                file=sys.stderr,
+            )
+        try:
+            idea = add_idea(
+                run_dir,
+                title=str(raw.get("title") or ""),
+                hypothesis=str(raw.get("hypothesis") or ""),
+                approach=str(raw.get("approach") or ""),
+                tool_hints=raw.get("tool_hints") if isinstance(raw.get("tool_hints"), list) else [],
+                success_signals=(
+                    raw.get("success_signals")
+                    if isinstance(raw.get("success_signals"), list)
+                    else []
+                ),
+                priority=raw.get("priority", 5),
+                parent_id=raw.get("parent_id"),
+                target=target,
+                path=raw.get("path"),
+                method=raw.get("method"),
+                params=raw.get("params") if isinstance(raw.get("params"), dict) else {},
+                risk=str(raw.get("risk") or "low"),
+                created_by=created_by,
+                round_num=round_num,
+            )
+            added.append(idea)
+        except CoopStateError as exc:
+            print(f"[warn] idea skipped: {exc}", file=sys.stderr)
+    return added
+
+
+def apply_judgement(
+    run_dir: Path,
+    mission: dict[str, Any],
+    judgement: dict[str, Any],
+    *,
+    round_num: int,
+) -> dict[str, Any]:
+    # Add Claude's new ideas for the next round.
+    added: list[dict[str, Any]] = []
+    for raw in judgement.get("new_ideas") or []:
+        if not isinstance(raw, dict):
+            continue
+        target, clamped = clamp_idea_target(raw.get("target"), mission.get("target"))
+        if clamped:
+            print(
+                f"[warn] judge idea target {raw.get('target')!r} outside mission target; "
+                f"clamped to {target!r}",
+                file=sys.stderr,
+            )
+        try:
+            idea = add_idea(
+                run_dir,
+                title=str(raw.get("title") or ""),
+                hypothesis=str(raw.get("hypothesis") or ""),
+                approach=str(raw.get("approach") or ""),
+                tool_hints=raw.get("tool_hints") if isinstance(raw.get("tool_hints"), list) else [],
+                success_signals=(
+                    raw.get("success_signals")
+                    if isinstance(raw.get("success_signals"), list)
+                    else []
+                ),
+                priority=raw.get("priority", 5),
+                parent_id=raw.get("parent_id"),
+                target=target,
+                path=raw.get("path"),
+                method=raw.get("method"),
+                params=raw.get("params") if isinstance(raw.get("params"), dict) else {},
+                risk=str(raw.get("risk") or "low"),
+                created_by="claude",
+                round_num=round_num + 1,
+            )
+            added.append(idea)
+        except CoopStateError as exc:
+            print(f"[warn] judge idea skipped: {exc}", file=sys.stderr)
+
+    # Reconcile the idea board with Claude's verdicts.
+    ideas = {str(item.get("id")): item for item in list_ideas(run_dir)}
+    for item in judgement.get("idea_judgements") or []:
+        if not isinstance(item, dict):
+            continue
+        idea_id = str(item.get("idea_id") or "")
+        idea = ideas.get(idea_id)
+        if idea is None:
+            continue
+        verdict = str(item.get("verdict") or "").lower()
+        target_status = {
+            "confirmed": "confirmed",
+            "refuted": "refuted",
+            "blocked": "blocked",
+            "needs_more_testing": "pending",
+            "not_tested": "pending",
+        }.get(verdict)
+        if not target_status or idea.get("status") == target_status:
+            continue
+        reason = str(item.get("reason") or "").strip()
+        updated_summary = "\n".join(
+            part
+            for part in (
+                str(idea.get("result_summary") or "").strip(),
+                f"[Claude judge] {reason}" if reason else "",
+            )
+            if part
+        )
+        try:
+            update_idea(
+                run_dir,
+                idea_id=idea_id,
+                status=target_status,
+                result_summary=updated_summary,
+                evidence_paths=idea.get("evidence_paths") or [],
+                confidence=idea.get("confidence"),
+            )
+        except CoopStateError as exc:
+            print(f"[warn] judgement update skipped: {exc}", file=sys.stderr)
+
+    return {"added_ideas": added}
+
+
+def reset_stale_ideas(run_dir: Path) -> None:
+    """Requeue orphaned in_progress / unjudged needs_claude ideas before a new round."""
+    for idea in list_ideas(run_dir):
+        status = idea.get("status")
+        if status not in ("in_progress", "needs_claude"):
+            continue
+        note = (
+            "reset in_progress → pending after round boundary"
+            if status == "in_progress"
+            else "requeued needs_claude → pending (no judge verdict applied)"
+        )
+        update_idea(
+            run_dir,
+            idea_id=str(idea.get("id")),
+            status="pending",
+            result_summary=(
+                str(idea.get("result_summary") or "") + f"\n[orchestrator] {note}"
+            ).strip(),
+            evidence_paths=idea.get("evidence_paths") or [],
+            confidence=idea.get("confidence"),
+        )
+
+
+def goal_evidence_grounded(run_dir: Path, mission: dict[str, Any] | None = None) -> bool:
+    """Retest 闸门口径：完成必须有 verified finding 支撑。
+
+    - 目标要 flag/答案时：flag 必须出现在 verified finding 的 evidence/title，
+      或其 evidence_paths 指向的证据文件内容里；observations 里的裸 flag
+      字符串只是声明，不算证据。
+    - 其他目标：存在任一 verified finding 即可。
+    """
+    verified = [item for item in list_findings(run_dir) if item.get("verified")]
+    if not verified:
+        return False
+    goal = str((mission or {}).get("goal") or "")
+    wants_flag = "flag" in goal.lower() or "答案" in goal
+    if not wants_flag:
+        return True
+    texts = [
+        f"{item.get('evidence') or ''} {item.get('title') or ''}" for item in verified
+    ]
+    if extract_flags(texts):
+        return True
+    for item in verified:
+        for raw_path in (item.get("evidence_paths") or [])[:50]:
+            path = Path(str(raw_path)).expanduser()
+            try:
+                if path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+                    texts.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+    return bool(extract_flags(texts))
+
+
+# ── briefs / executor ────────────────────────────────────────────────
+
+
+def build_brief(
+    args: argparse.Namespace,
+    run_dir: Path,
+    mission: dict[str, Any],
+    feedback: dict[str, Any] | None,
+) -> str:
+    progress = progress_summary(run_dir, latest=3)
+    pending = progress["ideas"]["pending"]
+    pending_lines = "\n".join(
+        f"- `{item['id']}` [P{item['priority']}] {item['title']}" for item in pending[:20]
+    ) or "- （队列为空；若目标未达成，请先用 coop_progress 检查，再结束）"
+    confirmed_facts = []
+    if feedback:
+        confirmed_facts = feedback.get("confirmed_facts") or []
+    confirmed_lines = "\n".join(f"- {item}" for item in confirmed_facts[:10]) or "- （暂无）"
+    next_brief = (feedback or {}).get("next_brief") or "按 idea 队列逐个执行，优先验证最接近成功的信号。"
+    state_dir = str(run_dir)
+    return f"""# VulnClaw 协作执行任务书
+
+目标：{mission.get('target')}
+总目标：{mission.get('goal')}
+原始任务：{mission.get('task')}
+范围：{mission.get('scope')}；允许动作：{mission.get('allow_actions') or args.mode}
+状态目录：{state_dir}
+
+请使用 VulnClaw skill：Use VulnClaw skill coop-executor
+
+## 协作协议（必须执行）
+
+1. 先调用 `coop_mission` 读取任务、约束、成功标准和当前队列。
+2. 循环调用 `coop_next_idea` 领取一个 pending idea；执行最小验证；调用 `coop_update_idea` 写回状态、结果与证据路径；重复直到 `coop_next_idea` 返回 `done=true`。
+3. 确认漏洞时调用 `coop_record_finding(verified=true, evidence_paths=[...], reproduction_steps=[...])`；仅有线索时用 `verified=false` 存为 candidate。
+4. 发现新路径时调用 `coop_add_idea`（带 `parent_id`），然后继续用 `coop_next_idea` 处理。
+5. 工具调度：先调用 `coop_tool_catalog('<任务关键词>')` 查路由；HexStrike 工具先 `hs_find_tools` 再 `hs_call`；主机侧 127.0.0.1 服务用 `fetch` / `http_probe_batch` / `python_execute`；逆向/取证/密码用 `rea` / pwn-mcp / `sage_*` / `cyberchef_*`。
+6. 原始响应写入 `{state_dir}/evidence/`（或 VulnClaw evidence 存储），不要把大段原始输出粘贴到回复里。
+7. 全部 idea 处理完或目标已证实后，调用 `coop_progress`、`coop_finish`，然后用 `FINAL:` 汇报已执行动作、确认发现、证据路径和阻塞点。
+8. 如果本轮仍未满足成功标准，不要提前 `FINAL`；继续领取队列中的下一个 idea。若确实无路可走，用 `NO_PATH:` 并说明证据。
+
+## 当前待验证 idea 队列
+
+{pending_lines}
+
+## 上一轮 Claude 判断（如有）
+
+{next_brief}
+
+已确认事实：
+{confirmed_lines}
+
+注意：只做任务范围内的最小验证；不要重复已被判为 refuted 的思路。若发现 flag 或满足成功标准，记录证据并结束。
+"""
+
+
+def run_executor(
+    args: argparse.Namespace,
+    *,
+    run_dir: Path,
+    brief_path: Path,
+    vulnclaw_name: str,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    command = [
+        args.executor,
+        args.target,
+        "--mode",
+        args.mode,
+        "--scope",
+        args.scope,
+        "--task-file",
+        str(brief_path),
+        "--name",
+        vulnclaw_name,
+        "--max-steps",
+        str(args.max_steps),
+        "--timeout",
+        str(args.timeout),
+        "--engine",
+        "solve",
+    ]
+    if args.allow_actions:
+        command += ["--allow-actions", args.allow_actions]
+    if args.block_actions:
+        command += ["--block-actions", args.block_actions]
+
+    started = time.time()
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    returncode = 1
+    # 与桥接同口径：独立进程组＋超时 killpg，避免外层兜底超时留下孤儿 VulnClaw
+    # 继续经 coop MCP 写共享状态。
+    proc = subprocess.Popen(
+        command,
+        cwd=str(ROOT),
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=args.timeout + 180)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = 124
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, stderr = proc.communicate()
+    stdout = stdout or ""
+    stderr = stderr or ""
+
+    duration = round(time.time() - started, 2)
+    runs_dir = Path(args.runs_dir).expanduser().resolve()
+    summary_path = runs_dir / vulnclaw_name / "run_summary.json"
+    summary = read_json(summary_path, None)
+    if not isinstance(summary, dict):
+        summary = extract_json_object(stdout) or {}
+        summary = {"ok": False, "error": "run_summary.json not found", **summary}
+    summary["_bridge_stdout_tail"] = _tail(stdout, 1500)
+    summary["_bridge_stderr_tail"] = _tail(stderr, 1500)
+    summary["_executor_returncode"] = returncode
+    summary["_executor_timed_out"] = timed_out
+    summary["_executor_duration_sec"] = duration
+    summary["_executor_command"] = command
+    return summary
+
+
+# ── reporting ────────────────────────────────────────────────────────
+
+
+def collect_round_context(run_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    ideas = list_ideas(run_dir)
+    findings = list_findings(run_dir)
+    observations: list[dict[str, Any]] = []
+    path = run_dir / "observations.jsonl"
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]:
+            try:
+                record = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(record, dict):
+                observations.append(record)
+    return ideas, findings, observations
+
+
+def build_final_report(
+    args: argparse.Namespace,
+    run_dir: Path,
+    mission: dict[str, Any],
+    state: dict[str, Any],
+    round_records: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    ideas = list_ideas(run_dir)
+    findings = list_findings(run_dir)
+    verified = [item for item in findings if item.get("verified")]
+    candidates = [item for item in findings if not item.get("verified")]
+
+    texts: list[str] = []
+    for finding in findings:
+        texts.extend([str(finding.get("evidence") or ""), str(finding.get("title") or "")])
+    for record in round_records:
+        texts.append(str(record.get("final_answer") or ""))
+        for fact in record.get("facts") or []:
+            if isinstance(fact, dict):
+                texts.append(str(fact.get("value") or ""))
+    observation_path = run_dir / "observations.jsonl"
+    if observation_path.is_file():
+        texts.extend(observation_path.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+    verified_texts = [
+        f"{item.get('evidence') or ''} {item.get('title') or ''}" for item in verified
+    ]
+    verified_flags = extract_flags(verified_texts)
+    flags = extract_flags(texts)
+    claimed_flags = [item for item in flags if item not in verified_flags]
+
+    lines = [
+        f"# Claude × VulnClaw 协作解题报告 — {state.get('run_id')}",
+        "",
+        f"- 目标：`{mission.get('target')}`",
+        f"- 总目标：{mission.get('goal')}",
+        f"- 状态：`{state.get('status')}`",
+        f"- 轮次：{state.get('round')} / {args.max_rounds}",
+        f"- 停止原因：{state.get('stop_reason') or '-'}",
+        f"- 规划/判断：{state.get('planner_backend')} / {state.get('judge_backend')}",
+        "",
+        "## 结论",
+        "",
+        f"- 已验证 finding：{len(verified)}；候选 finding：{len(candidates)}",
+        f"- 成功标准：{'；'.join(mission.get('success_criteria') or []) or '-'}",
+    ]
+    if verified_flags:
+        lines.append(f"- 已验证 flag：{', '.join(f'`{flag}`' for flag in verified_flags)}")
+    if claimed_flags:
+        lines.append(
+            f"- 未验证 flag 候选（仅声明，未经证据确认）：{', '.join(f'`{flag}`' for flag in claimed_flags)}"
+        )
+    lines += ["", "## 漏洞发现与利用链", ""]
+    if ideas:
+        for idea in ideas:
+            status = idea.get("status")
+            lines.append(
+                f"- **{idea.get('id')}** [{status}] {idea.get('title')} "
+                f"(by {idea.get('created_by')}, P{idea.get('priority')})"
+            )
+            if idea.get("result_summary"):
+                lines.append(f"  - 结果：{_clip(idea.get('result_summary'), 800)}")
+            if idea.get("evidence_paths"):
+                lines.append(f"  - 证据：{', '.join(str(p) for p in idea.get('evidence_paths')[:8])}")
+    else:
+        lines.append("- （无 idea 记录）")
+
+    lines += ["", "## Findings", ""]
+    if findings:
+        for finding in findings:
+            lines.append(
+                f"### {finding.get('id')} — {finding.get('title')} "
+                f"({finding.get('severity')}, {finding.get('status')})"
+            )
+            if finding.get("endpoint"):
+                lines.append(f"- 端点：`{finding.get('endpoint')}`")
+            if finding.get("vuln_type"):
+                lines.append(f"- 类型：{finding.get('vuln_type')}")
+            lines.append(f"- 证据：{_clip(finding.get('evidence'), 1500)}")
+            if finding.get("reproduction_steps"):
+                lines.extend(
+                    f"  {index}. {step}"
+                    for index, step in enumerate(finding.get("reproduction_steps")[:10], 1)
+                )
+            if finding.get("evidence_paths"):
+                lines.append(f"- 证据文件：{', '.join(str(p) for p in finding.get('evidence_paths')[:10])}")
+            lines.append("")
+    else:
+        lines.append("- （VulnClaw 未通过 coop_record_finding 记录 finding）")
+        lines.append("")
+    lines.append(
+        "> 说明：本节的 finding 以共享控制面 `findings.json` 为准；VulnClaw 自身摘要中的 "
+        "findings 计数来自其内置解析器，可能不包含通过 `coop_record_finding` 记录的项。"
+    )
+    lines.append("")
+
+    lines += ["## 每轮执行摘要", ""]
+    for record in round_records:
+        lines.append(
+            f"### Round {record.get('round')} — `{record.get('vulnclaw_run')}`"
+        )
+        lines.append(
+            f"- ok={record.get('ok')} exit={record.get('exit')} duration={record.get('duration_sec')}s "
+            f"timed_out={record.get('timed_out')}"
+        )
+        lines.append(
+            f"- findings: verified={record.get('verified_count')} candidates={record.get('candidate_count')} "
+            f"facts={record.get('facts_count')} tool_calls={record.get('tool_call_count')}"
+        )
+        coop_findings = record.get("coop_findings") or {}
+        if coop_findings:
+            lines.append(
+                f"- coop findings: verified={coop_findings.get('verified')} "
+                f"candidates={coop_findings.get('candidate')} total={coop_findings.get('total')}"
+            )
+        if record.get("final_answer"):
+            lines.append(f"- final_answer: {_clip(record.get('final_answer'), 1500)}")
+        if record.get("constraint_violations"):
+            lines.append(f"- constraint_violations: {', '.join(map(str, record.get('constraint_violations')[:5]))}")
+        lines.append(f"- summary: `{record.get('summary_json')}`")
+        lines.append("")
+
+    lines += [
+        "## 证据与产物",
+        "",
+        f"- 协作状态目录：`{run_dir}`",
+        f"- 证据目录：`{run_dir / 'evidence'}`",
+        f"- 最终报告 JSON：`{run_dir / 'final_report.json'}`",
+        f"- 轮次目录：`{run_dir / 'rounds'}`",
+        f"- Mission：`{run_dir / 'mission.json'}`",
+        f"- Ideas：`{run_dir / 'ideas.json'}`",
+        f"- Findings：`{run_dir / 'findings.json'}`",
+        f"- 观测日志：`{run_dir / 'observations.jsonl'}`",
+    ]
+
+    report = {
+        "run_id": state.get("run_id"),
+        "target": mission.get("target"),
+        "goal": mission.get("goal"),
+        "task": mission.get("task"),
+        "status": state.get("status"),
+        "rounds_completed": state.get("round"),
+        "max_rounds": args.max_rounds,
+        "goal_achieved": state.get("goal_achieved"),
+        "stop_reason": state.get("stop_reason"),
+        "success_criteria": mission.get("success_criteria") or [],
+        "flags": flags,
+        "verified_flags": verified_flags,
+        "claimed_flags": claimed_flags,
+        "findings": {"verified": verified, "candidate": candidates},
+        "ideas": ideas,
+        "rounds": round_records,
+        "paths": {
+            "run_dir": str(run_dir),
+            "evidence_dir": str(run_dir / "evidence"),
+            "mission": str(run_dir / "mission.json"),
+            "ideas": str(run_dir / "ideas.json"),
+            "findings": str(run_dir / "findings.json"),
+            "observations": str(run_dir / "observations.jsonl"),
+            "feedback": str(run_dir / "feedback.json"),
+            "final_report_md": str(run_dir / "final_report.md"),
+            "final_report_json": str(run_dir / "final_report.json"),
+        },
+        "backends": {
+            "planner": state.get("planner_backend"),
+            "judge": state.get("judge_backend"),
+            "executor": "vulnclaw",
+        },
+    }
+    return "\n".join(lines) + "\n", report
+
+
+# ── main ─────────────────────────────────────────────────────────────
+
+
+def _choose_run_name(runs_dir: Path, requested: str | None, resume: bool) -> str:
+    base = requested or f"coop-{datetime.now():%Y%m%d-%H%M%S}"
+    if resume:
+        return base
+    candidate = base
+    index = 2
+    while (runs_dir / candidate / "mission.json").exists():
+        candidate = f"{base}-{index}"
+        index += 1
+    return candidate
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    runs_dir = Path(args.runs_dir).expanduser()
+    if not runs_dir.is_absolute():
+        runs_dir = ROOT / runs_dir
+    runs_dir = runs_dir.resolve()
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.report_only:
+        if not args.name:
+            print("[coop] --report-only requires --name", file=sys.stderr)
+            return 2
+        run_name = args.name
+        run_dir = (runs_dir / run_name).resolve()
+        if not (run_dir / "mission.json").is_file():
+            print(f"[coop] mission.json not found in {run_dir}", file=sys.stderr)
+            return 1
+        mission = load_mission(run_dir)
+        state = read_json(run_dir / "state.json", {}) or {}
+        round_records = list(state.get("round_records") or [])
+        report_md, report_json = build_final_report(
+            args, run_dir, mission, state, round_records
+        )
+        (run_dir / "final_report.md").write_text(report_md, encoding="utf-8")
+        write_json(run_dir / "final_report.json", report_json)
+        if args.markdown:
+            print(report_md)
+        else:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "run_id": run_name,
+                        "status": state.get("status"),
+                        "goal_achieved": state.get("goal_achieved"),
+                        "flags": report_json["flags"],
+                        "run_dir": str(run_dir),
+                        "final_report_md": str(run_dir / "final_report.md"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        return 0
+
+    run_name = _choose_run_name(runs_dir, args.name, args.resume)
+    run_dir = ensure_run_dir(runs_dir / run_name)
+
+    pointer_path = runs_dir / ".coop_active.json"
+    allowed, reason = check_pointer_takeover(pointer_path, run_dir, force=args.force)
+    if not allowed:
+        print(f"[coop] {reason}", file=sys.stderr)
+        return 2
+    if reason.startswith("forced takeover"):
+        print(f"[coop] {reason}", file=sys.stderr)
+    write_pointer(
+        run_dir, run_id=run_name, pointer_path=pointer_path, pid=os.getpid(), status="running"
+    )
+    # 退出（含异常/SIGTERM）时清理指针，避免后续无关 VulnClaw run 的 coop_* 工具
+    # 继续解析到已结束的 run（跨链污染）。
+    atexit.register(clear_pointer_if_owner, pointer_path, run_dir)
+    signal.signal(signal.SIGTERM, _raise_system_exit)
+
+    env = os.environ.copy()
+    env["VULNCLAW_COOP_DIR"] = str(run_dir)
+    env["VULNCLAW_COOP_POINTER"] = str(pointer_path)
+
+    task = args.task or ""
+    if args.task_file:
+        task = Path(args.task_file).expanduser().read_text(encoding="utf-8")
+    if not task.strip():
+        task = f"在授权范围内测试 {args.target}，完成目标：{args.goal or '发现并验证漏洞'}"
+
+    mission_path = run_dir / "mission.json"
+    fatal_error = ""
+    resuming = bool(args.resume and mission_path.exists())
+    if resuming:
+        mission = load_mission(run_dir)
+        state = read_json(run_dir / "state.json", {}) or {}
+        start_round = int(state.get("round") or 0) + 1
+        round_records = list(state.get("round_records") or [])
+        previous_feedback = read_json(run_dir / "feedback.json", None)
+        if state.get("goal_achieved"):
+            print(
+                f"[coop] run {run_name} already goal_achieved; rebuilding report only",
+                file=sys.stderr,
+            )
+            report_md, report_json = build_final_report(
+                args, run_dir, mission, state, round_records
+            )
+            (run_dir / "final_report.md").write_text(report_md, encoding="utf-8")
+            write_json(run_dir / "final_report.json", report_json)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "run_id": run_name,
+                        "status": state.get("status"),
+                        "goal_achieved": True,
+                        "flags": report_json["flags"],
+                        "run_dir": str(run_dir),
+                        "final_report_md": str(run_dir / "final_report.md"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if state.get("status") in TERMINAL_STATUSES:
+            # 续跑未达成的终态 run：重新激活，执行器写入才不会被终态闸门拒绝。
+            state["status"] = "running"
+            state["stop_reason"] = ""
+            state["updated_at"] = now_iso()
+            write_json(run_dir / "state.json", state)
+    else:
+        mission = {
+            "run_id": run_name,
+            "target": args.target,
+            "goal": args.goal or "发现并验证目标上的可利用漏洞，获取任务要求的答案",
+            "task": task,
+            "scope": args.scope,
+            "mode": args.mode,
+            "allow_actions": args.allow_actions or args.mode,
+            "block_actions": args.block_actions,
+            "max_rounds": args.max_rounds,
+            "max_steps": args.max_steps,
+            "success_criteria": [],
+            "stop_conditions": [
+                "成功标准已由证据满足",
+                "达到最大轮次",
+                "没有可继续验证的路径",
+            ],
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+        }
+        write_mission(run_dir, mission)
+        state = {
+            "run_id": run_name,
+            "target": args.target,
+            "goal": mission["goal"],
+            "status": "running",
+            "round": 0,
+            "max_rounds": args.max_rounds,
+            "started_at": now_iso(),
+            "updated_at": now_iso(),
+            "planner_backend": "",
+            "judge_backend": "",
+            "goal_achieved": False,
+            "stop_reason": "",
+            "round_records": [],
+        }
+        write_json(run_dir / "state.json", state)
+        start_round = 1
+        round_records = []
+        previous_feedback = None
+        reset_executor_state(run_dir)
+
+        # Initial plan from Claude.
+        try:
+            plan, plan_meta = run_planner(args, mission)
+            write_json(run_dir / "planner_output.json", {"plan": plan, "meta": plan_meta})
+            added = apply_plan(run_dir, mission, plan, start_round, created_by="claude")
+            state["planner_backend"] = plan_meta.get("backend")
+            if plan_meta.get("error"):
+                state["planner_error"] = plan_meta["error"]
+            print(
+                f"[coop] planner={plan_meta.get('backend')} ideas_added={len(added)}",
+                file=sys.stderr,
+            )
+        except Exception as exc:  # noqa: BLE001
+            fatal_error = str(exc)
+            state["status"] = "error"
+            state["stop_reason"] = f"planner error: {_clip(exc, 400)}"
+            state["planner_backend"] = "error"
+            write_json(run_dir / "state.json", state)
+            print(f"[coop] planner error: {exc}", file=sys.stderr)
+
+    (run_dir / "coop_contract.md").write_text(coop_contract(run_dir), encoding="utf-8")
+
+    # If a resumed run has no pending ideas and the last judge said continue,
+    # ask the planner for a new batch.
+    if resuming:
+        pending = [item for item in list_ideas(run_dir) if item.get("status") == "pending"]
+        if not pending and previous_feedback and previous_feedback.get("continue_round"):
+            try:
+                plan, plan_meta = run_planner(
+                    args,
+                    mission,
+                    prior_context={
+                        "previous_feedback": previous_feedback,
+                        "progress": progress_summary(run_dir, latest=3),
+                    },
+                )
+                apply_plan(run_dir, mission, plan, start_round, created_by="claude")
+                state["planner_backend"] = plan_meta.get("backend")
+                if plan_meta.get("error"):
+                    state["planner_error"] = plan_meta["error"]
+            except Exception as exc:  # noqa: BLE001
+                fatal_error = str(exc)
+                state["status"] = "error"
+                state["stop_reason"] = f"planner error: {_clip(exc, 400)}"
+                state["planner_backend"] = "error"
+                print(f"[coop] planner error: {exc}", file=sys.stderr)
+
+    for round_num in (range(start_round, args.max_rounds + 1) if not fatal_error else []):
+        try:
+            reset_executor_state(run_dir)
+            reset_stale_ideas(run_dir)
+            ideas, findings, observations = collect_round_context(run_dir)
+            pending = [item for item in ideas if item.get("status") == "pending"]
+            if not pending:
+                plan, plan_meta = run_planner(
+                    args,
+                    mission,
+                    prior_context={
+                        "previous_feedback": previous_feedback,
+                        "progress": progress_summary(run_dir, latest=3),
+                    },
+                )
+                apply_plan(run_dir, mission, plan, round_num, created_by="claude")
+                state["planner_backend"] = plan_meta.get("backend")
+                if plan_meta.get("error"):
+                    state["planner_error"] = plan_meta["error"]
+                ideas = list_ideas(run_dir)
+                pending = [item for item in ideas if item.get("status") == "pending"]
+                if not pending:
+                    state["stop_reason"] = "no_pending_ideas"
+                    break
+
+            round_dir = run_dir / "rounds" / f"round-{round_num:02d}"
+            round_dir.mkdir(parents=True, exist_ok=True)
+            brief = build_brief(args, run_dir, mission, previous_feedback)
+            brief_path = round_dir / "brief.md"
+            brief_path.write_text(brief, encoding="utf-8")
+
+            vulnclaw_name = f"{run_name}-r{round_num:02d}"
+            state["round"] = round_num
+            state["updated_at"] = now_iso()
+            write_json(run_dir / "state.json", state)
+            print(
+                f"[coop] round {round_num}: pending={len(pending)} executor={vulnclaw_name}",
+                file=sys.stderr,
+            )
+
+            summary = run_executor(
+                args,
+                run_dir=run_dir,
+                brief_path=brief_path,
+                vulnclaw_name=vulnclaw_name,
+                env=env,
+            )
+            write_json(round_dir / "executor_command.json", summary.pop("_executor_command", []))
+            write_json(round_dir / "run_summary.json", summary)
+            bridge_summary_path = runs_dir / vulnclaw_name / "run_summary.json"
+            copy_if_exists(bridge_summary_path, round_dir / "run_summary.bridge.json")
+            copy_if_exists(
+                runs_dir / vulnclaw_name / "run_summary.md", round_dir / "run_summary.md"
+            )
+            (round_dir / "executor_stdout.log").write_text(
+                summary.get("_bridge_stdout_tail") or "", encoding="utf-8"
+            )
+            (round_dir / "executor_stderr.log").write_text(
+                summary.get("_bridge_stderr_tail") or "", encoding="utf-8"
+            )
+
+            ideas, findings, observations = collect_round_context(run_dir)
+            judgement, judge_meta = run_judge(
+                args,
+                mission,
+                round_num=round_num,
+                ideas=ideas,
+                findings=findings,
+                observations=observations,
+                summary=summary,
+                previous_feedback=previous_feedback,
+                run_dir=run_dir,
+            )
+            if judgement.get("goal_achieved") and not goal_evidence_grounded(run_dir, mission):
+                note = (
+                    "[orchestrator] rejected goal_achieved: no verified finding or flag "
+                    "in coop evidence"
+                )
+                judgement["goal_achieved"] = False
+                judgement["continue_round"] = True
+                judgement["assessment"] = (
+                    f"{judgement.get('assessment') or ''} {note}".strip()
+                )
+                judgement["stop_reason"] = ""
+            write_json(round_dir / "judge_output.json", {"judgement": judgement, "meta": judge_meta})
+            apply_judgement(run_dir, mission, judgement, round_num=round_num)
+            previous_feedback = {
+                **judgement,
+                "round": round_num,
+                "backend": judge_meta.get("backend"),
+                "created_at": now_iso(),
+            }
+            write_json(run_dir / "feedback.json", previous_feedback)
+            state["judge_backend"] = judge_meta.get("backend")
+            if judge_meta.get("error"):
+                state["judge_error"] = judge_meta["error"]
+            state["goal_achieved"] = bool(judgement.get("goal_achieved"))
+            state["updated_at"] = now_iso()
+            print(
+                f"[coop] judge={judge_meta.get('backend')} goal_achieved={judgement.get('goal_achieved')} "
+                f"continue={judgement.get('continue_round')}",
+                file=sys.stderr,
+            )
+
+            round_record = {
+                "round": round_num,
+                "vulnclaw_run": vulnclaw_name,
+                "ok": summary.get("ok"),
+                "exit": summary.get("vulnclaw_exit"),
+                "duration_sec": summary.get("duration_sec") or summary.get("_executor_duration_sec"),
+                "timed_out": summary.get("timed_out") or summary.get("_executor_timed_out"),
+                "findings_count": (summary.get("findings") or {}).get("total"),
+                "verified_count": (summary.get("findings") or {}).get("verified"),
+                "candidate_count": (summary.get("findings") or {}).get("candidates"),
+                "facts_count": len(summary.get("facts") or []),
+                "tool_call_count": summary.get("tool_call_count"),
+                "final_answer": summary.get("final_answer"),
+                "facts": summary.get("facts") or [],
+                "constraint_violations": summary.get("constraint_violations") or [],
+                "report_path": summary.get("report_path"),
+                "summary_json": str(round_dir / "run_summary.json"),
+                "bridge_summary_md": str(round_dir / "run_summary.md"),
+                "judge_backend": judge_meta.get("backend"),
+                "assessment": judgement.get("assessment"),
+                "next_brief": judgement.get("next_brief"),
+                "new_ideas": len(judgement.get("new_ideas") or []),
+            }
+            coop_finding_items = list_findings(run_dir)
+            round_record["coop_findings"] = {
+                "verified": len(
+                    [item for item in coop_finding_items if item.get("verified")]
+                ),
+                "candidate": len(
+                    [item for item in coop_finding_items if not item.get("verified")]
+                ),
+                "total": len(coop_finding_items),
+            }
+            round_records.append(round_record)
+            state["round_records"] = round_records
+            write_json(run_dir / "state.json", state)
+
+            if judgement.get("goal_achieved"):
+                state["status"] = "goal_achieved"
+                state["stop_reason"] = judgement.get("stop_reason") or "goal_achieved"
+                break
+            if not judgement.get("continue_round"):
+                state["status"] = "stopped"
+                state["stop_reason"] = judgement.get("stop_reason") or "judge_stopped"
+                break
+            if round_num >= args.max_rounds:
+                state["status"] = "max_rounds"
+                state["stop_reason"] = f"max_rounds={args.max_rounds}"
+                break
+        except Exception as exc:  # noqa: BLE001
+            fatal_error = str(exc)
+            state["status"] = "error"
+            state["stop_reason"] = f"error: {_clip(exc, 400)}"
+            print(f"[coop] fatal error: {exc}", file=sys.stderr)
+            break
+
+    if state.get("status") == "running":
+        state["status"] = "stopped"
+        state["stop_reason"] = state.get("stop_reason") or "loop_exhausted"
+    state["updated_at"] = now_iso()
+    state["finished_at"] = now_iso()
+    write_json(run_dir / "state.json", state)
+
+    report_md, report_json = build_final_report(args, run_dir, mission, state, round_records)
+    (run_dir / "final_report.md").write_text(report_md, encoding="utf-8")
+    write_json(run_dir / "final_report.json", report_json)
+
+    printable = {
+        "ok": not fatal_error and state.get("status") != "error",
+        "run_id": run_name,
+        "status": state.get("status"),
+        "goal_achieved": state.get("goal_achieved"),
+        "stop_reason": state.get("stop_reason"),
+        "rounds": state.get("round"),
+        "planner_backend": state.get("planner_backend"),
+        "judge_backend": state.get("judge_backend"),
+        "findings": {
+            "verified": len(report_json["findings"]["verified"]),
+            "candidates": len(report_json["findings"]["candidate"]),
+        },
+        "flags": report_json["flags"],
+        "run_dir": str(run_dir),
+        "final_report_md": str(run_dir / "final_report.md"),
+        "final_report_json": str(run_dir / "final_report.json"),
+        "error": fatal_error or None,
+    }
+    if args.markdown:
+        print(report_md)
+    else:
+        print(json.dumps(printable, ensure_ascii=False, indent=2))
+    return 0 if printable["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

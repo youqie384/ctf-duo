@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Antigravity -> VulnClaw bridge.
+
+Runs one headless VulnClaw workflow and prints a compact JSON summary.
+The executor receives the task brief plus the workspace tool manifest.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from vulnclaw_summary import collect, find_artifacts_dir, newest_main_session  # noqa: E402
+
+MODE_ACTIONS = {
+    "recon": "recon",
+    "scan": "recon,scan",
+    "full": "recon,scan,exploit,post_exploitation,report",
+}
+MODE_TASK = {
+    "recon": "对目标做只读侦察：端口与服务、HTTP 响应头、页面与 JS 中的端点线索、常见路径。不做利用。",
+    "scan": "对目标做侦察与漏洞发现：列出可验证的事实、端点、参数行为和候选问题；不做利用。",
+    "full": "按任务书完成对目标的完整流程：侦察、发现问题、验证、必要时执行并取证，直到拿到任务要求的结果。",
+}
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Run VulnClaw as the workspace executor.")
+    p.add_argument("target", help="target URL / host / IP")
+    p.add_argument("--mode", choices=sorted(MODE_ACTIONS), default="scan")
+    p.add_argument("--task", help="task brief (text)")
+    p.add_argument("--task-file", help="read task brief from a file")
+    p.add_argument("--name", help="run name (default: vl-YYYYmmdd-HHMMSS)")
+    p.add_argument("--scope", default="full", help="VulnClaw --scope (default: full)")
+    p.add_argument("--allow-actions", help="comma list; overrides --mode mapping")
+    p.add_argument("--block-actions", help="comma list")
+    p.add_argument("--max-steps", type=int, default=20)
+    p.add_argument("--timeout", type=int, default=900, help="bridge timeout in seconds")
+    p.add_argument("--report", help="write VulnClaw's final report to this path")
+    p.add_argument("--runs-dir", default=str(ROOT / "vulnclaw-output"))
+    p.add_argument("--resume-run", help="resume an exact run name")
+    p.add_argument("--resume", action="store_true", help="resume target state (default fresh)")
+    p.add_argument("--fail-on", default="verified", choices=["verified", "any", "never"])
+    p.add_argument("--scan-mode", default="standard", choices=["quick", "standard", "deep"])
+    p.add_argument("--engine", help="VulnClaw engine (solve/team/rounds)")
+    p.add_argument("--markdown", action="store_true", help="print markdown instead of JSON")
+    return p.parse_args(argv)
+
+
+def build_task(args: argparse.Namespace) -> str:
+    task = args.task or ""
+    if args.task_file:
+        task = Path(args.task_file).read_text(encoding="utf-8")
+    if not task.strip():
+        task = MODE_TASK[args.mode]
+    manifest_path = HERE / "TOOLS.md"
+    manifest = manifest_path.read_text(encoding="utf-8") if manifest_path.exists() else ""
+    return (
+        "你是本工作区的执行代理。严格按任务书执行，只操作任务书给出的目标。\n"
+        "优先使用可用的 MCP 工具：hexstrike（hs_find_tools / hs_call / hs_exec）、pwn-mcp、rea、"
+        "cyberchef、sage-repl；主机命令与 ./kali.sh 也可用。\n"
+        "只做任务书要求的最小步骤；除非任务书明确要求，不要做全量目录枚举、大范围扫描或长时间暴力尝试。\n"
+        "长输出写入文件，不要在回复里粘贴大段原始输出。\n"
+        "最终汇报：已执行动作、观测事实、确认的发现、证据路径、阻塞点。\n\n"
+        f"=== 目标 ===\n{args.target}\n\n"
+        f"=== 工作区工具 ===\n{manifest}\n\n"
+        f"=== 任务书 ===\n{task.strip()}\n"
+    )
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    name = args.resume_run or args.name or f"vl-{datetime.now():%Y%m%d-%H%M%S}"
+    runs_dir = Path(args.runs_dir).expanduser()
+    if not runs_dir.is_absolute():
+        runs_dir = ROOT / runs_dir
+    runs_dir = runs_dir.resolve()
+    runs_dir.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    vulnclaw_bin = shutil.which("vulnclaw", path=env["PATH"]) or str(Path(local_bin) / "vulnclaw")
+    if not Path(vulnclaw_bin).exists():
+        print(json.dumps({"ok": False, "error": "vulnclaw not found", "path": vulnclaw_bin}, ensure_ascii=False))
+        return 127
+
+    task = build_task(args)
+    allow_actions = args.allow_actions or MODE_ACTIONS[args.mode]
+    report_path = None
+    if args.report:
+        report_path = Path(args.report).expanduser()
+        if not report_path.is_absolute():
+            report_path = ROOT / report_path
+        report_path = report_path.resolve()
+
+    cmd = [
+        vulnclaw_bin,
+        "run",
+        args.target,
+        "--non-interactive",
+        "--scope",
+        args.scope,
+        "--prompt",
+        task,
+        "--max-steps",
+        str(args.max_steps),
+        "--runs-dir",
+        str(runs_dir),
+        "--fail-on",
+        args.fail_on,
+        "--scan-mode",
+        args.scan_mode,
+        "--allow-actions",
+        allow_actions,
+    ]
+    if args.block_actions:
+        cmd += ["--block-actions", args.block_actions]
+    if args.engine:
+        cmd += ["--engine", args.engine]
+    if report_path:
+        cmd += ["--output", str(report_path)]
+    if args.resume_run:
+        cmd += ["--resume-run", args.resume_run]
+    else:
+        cmd += ["--run-name", name]
+        if not args.resume:
+            cmd += ["--no-resume"]
+
+    bridge_log = runs_dir / f"{name}.bridge.log"
+    start_ts = time.time()
+    status_path = runs_dir / f"{name}.bridge_status.json"
+    status = {
+        "status": "running",
+        "run_name": name,
+        "target": args.target,
+        "mode": args.mode,
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+        "bridge_log": str(bridge_log),
+        "summary_json": str(runs_dir / name / "run_summary.json"),
+    }
+    status_path.write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    timed_out = False
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        output, _ = proc.communicate(timeout=args.timeout)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        rc = 124
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            output, _ = proc.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            output, _ = proc.communicate()
+
+    bridge_log.write_text(output or "", encoding="utf-8")
+
+    runs_dirs = [runs_dir, Path.home() / ".vulnclaw" / "runs"]
+    artifacts_dir, bridge_run_dir = find_artifacts_dir(runs_dirs, name, start_ts)
+    # 日志里捞到的 summary 路径只接受明确属于本 run 的（路径含 /<name>/），
+    # 否则并发运行时可能把别的 run 的产物归到本次。
+    if artifacts_dir is None or artifacts_dir.name != name:
+        for found in re.findall(r"(/[^\s]+/summary\.json)", output or ""):
+            candidate = Path(found)
+            if candidate.exists() and name in candidate.parts:
+                artifacts_dir = candidate.parent
+                break
+    sessions_dir = Path.home() / ".vulnclaw" / "sessions"
+    session_path = newest_main_session(sessions_dir, start_ts, run_name=name)
+
+    result, markdown = collect(
+        bridge_run_dir,
+        artifacts_dir,
+        session_path,
+        bridge_log=bridge_log,
+    )
+    out_dir = runs_dir / name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_path = out_dir / "run_summary.md"
+    md_path.write_text(markdown, encoding="utf-8")
+
+    ok = (not timed_out) and rc in (0, 2, 3)
+    final = {
+        "ok": ok,
+        "vulnclaw_exit": rc,
+        "timed_out": timed_out,
+        "duration_sec": round(time.time() - start_ts, 1),
+        "run_name": name,
+        "mode": args.mode,
+        "scope": args.scope,
+        "allow_actions": allow_actions,
+        "summary_json": str(out_dir / "run_summary.json"),
+        "status_json": str(status_path),
+        "summary_md": str(md_path),
+        "bridge_log": str(bridge_log),
+        "report_path": result.get("report_path") or (str(report_path) if report_path else None),
+        **result,
+    }
+    final["ok"] = ok
+    (out_dir / "run_summary.json").write_text(
+        json.dumps(final, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    status.update(
+        {
+            "status": "done" if ok else ("timeout" if timed_out else "error"),
+            "ok": ok,
+            "vulnclaw_exit": rc,
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+            "summary_json": str(out_dir / "run_summary.json"),
+        }
+    )
+    status_path.write_text(json.dumps(status, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if args.markdown:
+        print(markdown)
+    else:
+        tail = "\n".join((output or "").splitlines()[-12:])
+        if len(tail) > 1800:
+            tail = tail[-1800:]
+        final["log_tail"] = tail
+        print(json.dumps(final, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
