@@ -1,0 +1,21 @@
+# -*- mode: ruby -*-
+# CTF Duo — Kali VM 定义（Vagrant + libvirt）
+# 由 install.sh 复制到 ~/.ctf-duo/kali-vm/ 后 `vagrant up --provider=libvirt`。
+# 镜像：kalilinux/rolling（Vagrant Cloud 官方 Kali）。
+Vagrant.configure("2") do |config|
+  config.vm.box = "kalilinux/rolling"
+  config.vm.hostname = "kali-ctf-duo"
+
+  # 同步仓库以便 VM 内取用脚本（可选）
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  config.vm.provider :libvirt do |lv|
+    lv.driver = "kvm"
+    lv.memory = 4096
+    lv.cpus = 2
+    lv.machine_virtual_size = 40   # GB
+  end
+
+  # VM 内安装 HexStrike + 常用工具
+  config.vm.provision "shell", path: "provision.sh"
+end

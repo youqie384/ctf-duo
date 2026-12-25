@@ -72,9 +72,11 @@
 ```
 .
 ├── CLAUDE.md / AGENTS.md      链路用法、执行标准、边界、已知坑（常驻指令）
+├── install.sh                 Linux 一键安装脚本（幂等 / --dry-run / 可裁剪）
 ├── SETUP.md                   从零搭建完整环境的分步指南（依赖分级 + 降级路径）
 ├── CHANGELOG.md               版本变更记录
 ├── kali.sh                    Kali VM 统一入口（libvirt 自动开机 / 找 IP / SSH）
+├── kali/                      Kali VM 定义（Vagrantfile + VM 内 provision.sh，装 HexStrike）
 ├── config/
 │   └── vulnclaw.config.example.yaml   VulnClaw MCP 配置模板（占位符 + 网络命名空间说明）
 ├── mcp/                       执行工具适配层（随仓库提供）
@@ -111,6 +113,28 @@
 | **红队工具**（可选） | 部分技能引用 `$DSH_HOME` / `~/.dsh/redteam/toolkit/` 下的二进制，按本机路径调整 |
 
 ## 🚀 快速开始
+
+### 方式一：一键安装（推荐）
+
+```bash
+git clone https://github.com/youqie384/ctf-duo.git
+cd ctf-duo
+./install.sh                 # 完整安装：系统工具/Node/uv/Claude Code/VulnClaw/pwn-mcp/rea/sage/nuclei + Kali VM
+```
+
+`install.sh` 幂等、可 `--dry-run` 预览，支持按需裁剪：
+
+| 参数 | 作用 |
+|---|---|
+| `--no-kali` | 跳过 Kali VM（仅主机侧） |
+| `--minimal` | 最小闭环：VulnClaw + coop + node + uv + Claude Code |
+| `--no-sage` | 跳过 SageMath（体积大） |
+| `--no-re` | 跳过 rea / cyberchef |
+| `--dry-run` | 只打印将执行的动作，不实际安装 |
+
+> 仍需手动：运行 `claude` 登录（需 Anthropic 账号）；Kali VM 需机器支持 KVM 硬件虚拟化。脚本结尾会提示。
+
+### 方式二：手动搭建
 
 > 前置：已按 [SETUP.md](SETUP.md) 装好 VulnClaw（必需）并按需配置 MCP。下面演示最小闭环（本地 fixture）。
 
