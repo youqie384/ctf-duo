@@ -46,7 +46,7 @@
 ## 快速开始
 
 ```bash
-cd claude-vulnclaw-workflow
+cd ctf-duo
 
 # 1. 安装 VulnClaw 侧适配（首次或升级后）
 ~/.local/venvs/vulnclaw/bin/python 工具/vulnclaw-coop/install_coop.py

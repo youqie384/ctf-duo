@@ -21,7 +21,7 @@
 ## 二、调用
 
 ```bash
-cd claude-vulnclaw-workflow
+cd ctf-duo
 
 ./工具/vulnclaw-bridge/vulnclaw-run TARGET \
   --mode recon|scan|full \
