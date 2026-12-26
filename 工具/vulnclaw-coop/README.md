@@ -72,7 +72,8 @@ python3 工具/vulnclaw-coop/fixtures/vuln_calc_server.py --port 18091
 
 | 参数 | 说明 |
 |---|---|
-| `--planner claude\|heuristic` | 规划脑后端；默认 `claude` |
+| `--planner claude\|heuristic\|session` | 规划脑后端；默认 `claude`。`session`＝会话智能体已做好分析，直接读 `--ideas-file` 的 idea 队列，不调 headless Claude |
+| `--ideas-file PATH` | 配合 `--planner session`：JSON 文件（完整 plan 对象或裸 idea 列表）。每次补队时重读，运行中向文件追加新 idea 即可在下一轮注入；坏文件直接报错，不降级模板 |
 | `--judge claude\|heuristic` | 判断脑后端；默认 `claude` |
 | `--max-rounds N` | 最多几轮「Claude 判断 → VulnClaw 执行」 |
 | `--max-steps N` | 每轮 VulnClaw solve 的步数上限 |

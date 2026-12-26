@@ -1,3 +1,4 @@
+import argparse
 import json
 import importlib.machinery
 import importlib.util
@@ -387,6 +388,24 @@ def test_extract_flags_handles_escaped_evidence():
     assert mod.extract_flags(["no flag here"]) == []
 
 
+def test_extract_flags_recognizes_lowercase_brand_prefixes():
+    mod = _load_coop_run_module()
+    # 回归：dasctf{ 等小写品牌前缀曾被闸门漏掉（假阴性）
+    assert mod.extract_flags(["flag=dasctf{lower_case_prefix_works}"]) == [
+        "dasctf{lower_case_prefix_works}"
+    ]
+    assert mod.extract_flags(["moectf{abc_123}", "nssctf{xyz_789}"]) == [
+        "moectf{abc_123}",
+        "nssctf{xyz_789}",
+    ]
+    assert mod.extract_flags(["flag{lower_case}"]) == ["flag{lower_case}"]
+    assert mod.extract_flags(["CTF2{upper_case}"]) == ["CTF2{upper_case}"]
+    # 数字粘连不算（前缀须字母开头，lookbehind 阻止从词中起匹）；
+    # 字母开头的整词会作为前缀匹配，与旧版大写行为一致
+    assert mod.extract_flags(["123dasctf{abcdef}"]) == []
+    assert mod.extract_flags(["xnotdasctf{abcdef}"]) == ["xnotdasctf{abcdef}"]
+
+
 def test_heuristic_judge_uses_evidence_file_grounding(tmp_path):
     mod = _load_coop_run_module()
     sys.path.insert(0, str(HERE))
@@ -418,3 +437,111 @@ def test_heuristic_judge_uses_evidence_file_grounding(tmp_path):
     )
     assert judgement["goal_achieved"] is True
     assert judgement["continue_round"] is False
+
+
+def test_session_planner_loads_ideas_file(tmp_path):
+    executor = _make_executor(tmp_path)
+    ideas_file = tmp_path / "ideas.json"
+    ideas_file.write_text(
+        json.dumps(
+            {
+                "task_understanding": "session agent already analyzed the target",
+                "success_criteria": ["读取 FLAG 文件并给出 flag"],
+                "ideas": [
+                    {
+                        "title": "session-authored crypto attack",
+                        "hypothesis": "Coppersmith unknown-divisor recovers the small root",
+                        "approach": "run small_roots with explicit epsilon",
+                        "tool_hints": ["sage-repl"],
+                        "priority": 1,
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    proc, run_dir = _run_orchestrator(
+        tmp_path,
+        planner="session",
+        judge="heuristic",
+        executor=executor,
+        extra=["--ideas-file", str(ideas_file)],
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "planner=session" in proc.stderr
+    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["planner_backend"] == "session"
+    assert not state.get("planner_error")
+    ideas = json.loads((run_dir / "ideas.json").read_text(encoding="utf-8"))["ideas"]
+    assert any(i["title"] == "session-authored crypto attack" for i in ideas)
+    assert not any(i["title"].startswith("入口侦察") for i in ideas)
+    report = json.loads((run_dir / "final_report.json").read_text(encoding="utf-8"))
+    assert report["goal_achieved"] is True
+    meta = json.loads((run_dir / "planner_output.json").read_text(encoding="utf-8"))["meta"]
+    assert meta["backend"] == "session"
+    assert meta["source"] == str(ideas_file)
+
+
+def test_session_planner_accepts_bare_idea_list(tmp_path):
+    executor = _make_executor(tmp_path)
+    ideas_file = tmp_path / "ideas.json"
+    ideas_file.write_text(
+        json.dumps([{"title": "bare-list idea", "hypothesis": "h", "approach": "a"}]),
+        encoding="utf-8",
+    )
+    proc, run_dir = _run_orchestrator(
+        tmp_path,
+        planner="session",
+        judge="heuristic",
+        executor=executor,
+        extra=["--ideas-file", str(ideas_file)],
+    )
+    assert proc.returncode == 0, proc.stderr
+    ideas = json.loads((run_dir / "ideas.json").read_text(encoding="utf-8"))["ideas"]
+    assert any(i["title"] == "bare-list idea" for i in ideas)
+
+
+def test_session_planner_requires_ideas_file(tmp_path):
+    executor = _make_executor(tmp_path)
+    proc, _ = _run_orchestrator(
+        tmp_path, planner="session", judge="heuristic", executor=executor
+    )
+    assert proc.returncode == 2
+    assert "--ideas-file" in proc.stderr
+
+
+def test_session_planner_bad_file_fails_without_fallback(tmp_path):
+    executor = _make_executor(tmp_path)
+    proc, run_dir = _run_orchestrator(
+        tmp_path,
+        planner="session",
+        judge="heuristic",
+        executor=executor,
+        extra=["--ideas-file", str(tmp_path / "missing.json")],
+    )
+    assert proc.returncode == 1
+    assert "降级 heuristic" not in proc.stderr
+    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["status"] == "error"
+    assert state["planner_backend"] == "error"
+
+
+def test_session_plan_unit_defaults_and_validation(tmp_path):
+    mod = _load_coop_run_module()
+    args = argparse.Namespace(ideas_file=str(tmp_path / "ideas.json"))
+    mission = {"goal": "recover the flag", "task": "crypto task"}
+    (tmp_path / "ideas.json").write_text(
+        json.dumps({"ideas": [{"title": "t1"}]}), encoding="utf-8"
+    )
+    plan, meta = mod.session_plan(args, mission)
+    assert meta["backend"] == "session"
+    assert plan["success_criteria"] == ["recover the flag"]
+    assert plan["task_understanding"] == "crypto task"
+    assert plan["stop_conditions"]
+    (tmp_path / "ideas.json").write_text(json.dumps({"ideas": []}), encoding="utf-8")
+    try:
+        mod.session_plan(args, mission)
+        raise AssertionError("empty ideas must raise")
+    except mod.ClaudeCallError:
+        pass

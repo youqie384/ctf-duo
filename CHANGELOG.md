@@ -2,6 +2,17 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.4.0] - 2026-12-26
+
+### 新增
+- **会话规划脑（`--planner session`）**：会话智能体已做好分析时，用 `--ideas-file <json>` 直供 idea 队列，跳过 headless Claude 规划调用（规避其 180s 超时降级出通用 web 模板 idea 的问题）。接受完整 plan 对象或裸 idea 列表；缺 `--ideas-file` 直接报错；坏文件硬失败、不降级模板。每次补队重读文件，运行中向文件追加新 idea 即可在下一轮注入（`add_idea` 按 title+hypothesis 去重，已完成 idea 不会重复入队）。
+
+### 修复
+- **flag 闸门假阴性**：`extract_flags` 前缀正则由「仅大写品牌或字面 `flag{`」放宽为 `[A-Za-z][A-Za-z0-9_]{1,15}\{`，小写品牌前缀（`dasctf{`/`moectf{`/`nssctf{` 等）不再被 `goal_evidence_grounded` 漏判，避免 judge 已判达成却被编排器拒绝。
+
+### 测试
+- `test_coop_run.py` 新增 6 例：session 入队/裸列表/缺参/坏文件不降级/单元默认值，及小写前缀正则回归（含数字粘连边界）。
+
 ## [1.3.0] - 2026-12-26
 
 ### 新增

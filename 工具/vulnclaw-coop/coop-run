@@ -96,7 +96,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--max-rounds", type=int, default=3)
     parser.add_argument("--max-steps", type=int, default=30, help="VulnClaw steps per round")
     parser.add_argument("--timeout", type=int, default=900, help="VulnClaw bridge timeout per round")
-    parser.add_argument("--planner", choices=["claude", "heuristic"], default="claude")
+    parser.add_argument("--planner", choices=["claude", "heuristic", "session"], default="claude")
+    parser.add_argument(
+        "--ideas-file",
+        help="session planner: JSON file with the idea queue (requires --planner session); "
+        "re-read on each refill, so new ideas can be appended while the run is live",
+    )
     parser.add_argument("--judge", choices=["claude", "heuristic"], default="claude")
     parser.add_argument("--claude-bin", default="claude")
     parser.add_argument("--claude-model", default="")
@@ -125,7 +130,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="rebuild final_report.md/json from an existing run without executing",
     )
     parser.add_argument("--markdown", action="store_true", help="print the final report markdown")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.planner == "session" and not args.ideas_file:
+        parser.error("--planner session requires --ideas-file")
+    return args
 
 
 # ── generic helpers ──────────────────────────────────────────────────
@@ -197,9 +205,11 @@ def unique_strings(items: list[Any], limit: int = 20) -> list[str]:
 
 
 def extract_flags(texts: list[str]) -> list[str]:
+    # 前缀大小写都认：大写品牌（FLAG{/CTF2{）与小写品牌（flag{/dasctf{/moectf{）。
+    # 旧版只认大写或字面 flag{，dasctf{ 这类小写前缀会被闸门漏掉（假阴性）。
     pattern = re.compile(
         r"(?<![A-Za-z0-9_])"
-        r"(?:[A-Z][A-Z0-9_]{1,15}\{[^{}\s]{4,200}\}|flag\{[^{}\s]{4,200}\})"
+        r"[A-Za-z][A-Za-z0-9_]{1,15}\{[^{}\s]{4,200}\}"
     )
     found: list[str] = []
     for text in texts:
@@ -498,12 +508,47 @@ def heuristic_judge(
 # ── planning / judging / applying ────────────────────────────────────
 
 
+def session_plan(args: argparse.Namespace, mission: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Load the idea queue written by the session agent (no headless Claude call).
+
+    Accepts a full plan object {"ideas": [...], ...} or a bare idea list.
+    Re-read on every refill: duplicates are deduped by add_idea (title+hypothesis),
+    so appending new ideas to the file mid-run injects them at the next refill.
+    Fail hard on bad input — silently falling back to template ideas would defeat
+    the purpose of session planning.
+    """
+    path = Path(args.ideas_file)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ClaudeCallError(f"session ideas file unreadable: {exc}") from exc
+    try:
+        plan = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ClaudeCallError(f"session ideas file is not valid JSON: {exc}") from exc
+    if isinstance(plan, list):
+        plan = {"ideas": plan}
+    if not isinstance(plan, dict):
+        raise ClaudeCallError("session ideas file must contain a JSON object or idea list")
+    plan.setdefault("task_understanding", str(mission.get("task") or mission.get("goal") or ""))
+    if not plan.get("success_criteria"):
+        plan["success_criteria"] = [str(mission.get("goal") or "完成原始任务并给出证据")]
+    plan.setdefault(
+        "stop_conditions",
+        ["成功标准已由证据满足", "达到最大轮次", "没有可继续验证的路径"],
+    )
+    validate_plan(plan)
+    return plan, {"backend": "session", "source": str(path)}
+
+
 def run_planner(
     args: argparse.Namespace,
     mission: dict[str, Any],
     *,
     prior_context: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    if args.planner == "session":
+        return session_plan(args, mission)
     if args.planner == "heuristic":
         return heuristic_plan(mission), {"backend": "heuristic"}
     prompt = build_planner_prompt(
