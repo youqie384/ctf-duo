@@ -2,6 +2,23 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.3.0] - 2026-12-26
+
+### 新增
+- **经验蒸馏合流（coop-merge）**：coop 链路经 `coop_record_finding` 记录的 verified findings 现在会并入 VulnClaw 的经验蒸馏证据，coop run 也能沉淀知识卡片（此前蒸馏只读内置 session，coop 战果恒产 0 卡）。覆盖两个入口：run 完成态自动蒸馏（`orchestrator.py`）与手动回填 `vulnclaw learn` / REPL `/learn`（`cli/experience_ops.py`）。
+  - **run 绑定**：按 run 名推导（`<coop>-rNN` → 兄弟 coop 目录）或 `VULNCLAW_COOP_DIR` 解析，不回退全局指针，避免残留指针/并行 run 跨目标污染。
+  - **跨源去重**：finding_id ＋ (title, endpoint) 内容键双去重。
+  - **多轮去重（M2）**：蒸馏成功后写 `distilled_findings.json` 标记，后续轮次跳过已蒸馏证据，不再重复调 LLM/产重复卡。
+  - **证据回链**：合流证据携带 `coop_run_dir`/`path`，标记记录 lesson_ids，卡片可回溯到 coop `findings.json`。
+  - **deadend 学习**：refuted/blocked 的 coop ideas 映射为 failed paths，coop 链路可沉淀失败教训卡。
+- **安装器安全加固**：`rollback(sp, home=...)` 参数化用户目录（沙箱调用不触碰真实 `~/.vulnclaw`）；venv 文件回滚前校验补丁标记（pip 升级后拒绝降级）；config/skill 回滚加版本守卫（仅处理仍属 coop 安装的文件）；自愈/升级不再备份已打补丁内容（保护 pristine 回滚基线）；备份同秒冲突加序号。
+- **测试**：`test_distill_merge.py`（适配器单测）、`test_installer_safety.py`（安装器安全单测）、`test_orchestrator_merge.py`（venv 集成，7 场景，需 VulnClaw 环境本地跑）。
+
+### 变更
+- `install_coop.py` 补丁点 4 → 7：新增 `orchestrator.py` / `cli/experience_ops.py`（coop-merge-v3 块）与 `agent/distiller.py`（coop-distill-mark 块），均带备份/幂等/路径自愈/标记守卫回滚。
+- `coop_state.py` 新增蒸馏适配层（`verified_findings_for_distillation` / `coop_failed_paths` / `mark_findings_distilled` / `coop_dir_for_run` 等），只读、永不抛错、有界证据。
+- CI 单测矩阵新增 `test_distill_merge.py` 与 `test_installer_safety.py`（Python 3.10 / 3.12）。
+
 ## [1.2.0] - 2026-12-25
 
 ### 新增

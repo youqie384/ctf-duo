@@ -24,3 +24,5 @@ jobs:
           python -m pytest -q
           工具/vulnclaw-coop/tests/test_coop_state.py
           工具/vulnclaw-coop/tests/test_coop_run.py
+          工具/vulnclaw-coop/tests/test_distill_merge.py
+          工具/vulnclaw-coop/tests/test_installer_safety.py

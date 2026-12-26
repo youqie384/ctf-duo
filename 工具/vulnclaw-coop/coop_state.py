@@ -737,6 +737,218 @@ def list_findings(run_dir: Path | str) -> list[dict[str, Any]]:
     return list(_load_findings_doc(Path(run_dir))["findings"])
 
 
+# ── distillation adapter ─────────────────────────────────────────────
+
+DISTILL_EVIDENCE_LIMIT = 4000
+DISTILL_MAX_FINDINGS = 20
+DISTILL_MAX_STEPS = 12
+DISTILL_ENDPOINT_LIMIT = 500
+DISTILL_VULN_TYPE_LIMIT = 120
+
+
+def coop_dir_for_run(run_name: str | None) -> Path | None:
+    """Derive the coop state dir from a VulnClaw round run name.
+
+    coop-run names each executor round ``<coop-run>-rNN``; the shared state
+    lives in the sibling ``vulnclaw-output/<coop-run>`` directory. Binding the
+    merge to the current run name avoids stale-pointer / parallel-run
+    contamination.
+    """
+    name = str(run_name or "").strip()
+    match = re.match(r"^(.*)-r\d{2,}$", name)
+    if not match:
+        return None
+    candidate = WORKSPACE_ROOT / "vulnclaw-output" / match.group(1)
+    try:
+        if (candidate / "findings.json").is_file():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+def _distill_source_dir(
+    run_dir: Path | str | None, run_name: str | None
+) -> Path | None:
+    """Explicit run_dir > run-name derivation > VULNCLAW_COOP_DIR (no pointer)."""
+    return (
+        _as_path(run_dir)
+        or coop_dir_for_run(run_name)
+        or _as_path(os.environ.get("VULNCLAW_COOP_DIR"))
+    )
+
+
+def distilled_finding_ids(
+    run_dir: Path | str | None = None, *, run_name: str | None = None
+) -> set[str]:
+    """Finding ids already distilled for this coop run (M2 dedup marker)."""
+    try:
+        resolved = _distill_source_dir(run_dir, run_name)
+        if resolved is None:
+            return set()
+        marker = read_json(resolved / "distilled_findings.json", {})
+        if not isinstance(marker, dict):
+            return set()
+        return {str(key) for key in marker}
+    except Exception:
+        return set()
+
+
+def mark_findings_distilled(
+    run_id: str,
+    findings: Iterable[Any],
+    lesson_ids: Iterable[str] = (),
+    *,
+    run_dir: Path | str | None = None,
+) -> None:
+    """Record which coop findings were distilled, with provenance backlinks.
+
+    Written after a successful distillation pass so later rounds skip
+    unchanged findings (M2) and each lesson can be traced back to its coop
+    findings.json via ``distilled_findings.json``. Never raises.
+    """
+    try:
+        resolved = _distill_source_dir(run_dir, run_id)
+        if resolved is None:
+            return
+        coop_findings = [
+            f
+            for f in findings
+            if isinstance(f, dict) and f.get("source") == "coop" and f.get("finding_id")
+        ]
+        if not coop_findings:
+            return
+        lessons = [str(lid) for lid in lesson_ids]
+        with run_lock(resolved):
+            marker = read_json(resolved / "distilled_findings.json", {})
+            if not isinstance(marker, dict):
+                marker = {}
+            for finding in coop_findings:
+                fid = str(finding["finding_id"])
+                entry = marker.get(fid) if isinstance(marker.get(fid), dict) else {}
+                entry.update(
+                    {
+                        "run_id": str(run_id),
+                        "coop_dir": str(resolved),
+                        "distilled_at": now_iso(),
+                        "lesson_ids": sorted(
+                            set(entry.get("lesson_ids", [])) | set(lessons)
+                        ),
+                    }
+                )
+                marker[fid] = entry
+            write_json(resolved / "distilled_findings.json", marker)
+    except Exception:
+        return
+
+
+def coop_failed_paths(
+    run_dir: Path | str | None = None, *, run_name: str | None = None
+) -> list[dict[str, Any]]:
+    """Map refuted/blocked coop ideas to distiller failed-path records.
+
+    Enables deadend lessons from the coop loop: the distiller accepts
+    candidates citing a recorded failed path name. Read-only; never raises.
+    """
+    try:
+        resolved = _distill_source_dir(run_dir, run_name)
+        if resolved is None:
+            return []
+        ideas = _load_ideas_doc(resolved)["ideas"]
+        paths: list[dict[str, Any]] = []
+        for idea in ideas:
+            if not isinstance(idea, dict):
+                continue
+            if idea.get("status") not in ("refuted", "blocked"):
+                continue
+            title = str(idea.get("title") or "").strip()
+            if not title:
+                continue
+            summary = str(idea.get("result_summary") or "").strip()
+            name = f"{title}: {summary}" if summary else title
+            paths.append(
+                {
+                    "name": name[:300],
+                    "status": "failed",
+                    "source": "coop",
+                    "idea_id": str(idea.get("id") or ""),
+                }
+            )
+            if len(paths) >= DISTILL_MAX_FINDINGS:
+                break
+        return paths
+    except Exception:
+        return []
+
+
+def verified_findings_for_distillation(
+    run_dir: Path | str | None = None,
+    *,
+    run_name: str | None = None,
+    skip_distilled: bool = True,
+) -> list[dict[str, Any]]:
+    """Return verified coop findings as distiller-compatible evidence dicts.
+
+    VulnClaw's experience distiller only reads built-in session findings;
+    results recorded via ``coop_record_finding`` live in this state layer.
+    Resolution: explicit ``run_dir`` > ``run_name`` derivation >
+    ``VULNCLAW_COOP_DIR``. Deliberately no pointer fallback: distillation must
+    only see findings belonging to the run being distilled. Findings already
+    distilled for this coop run are skipped (``skip_distilled``) so multi-round
+    runs do not re-distill unchanged evidence. Each dict carries provenance
+    (``coop_run_dir`` / ``path``). Read-only; never raises.
+    """
+    try:
+        resolved = _distill_source_dir(run_dir, run_name)
+        if resolved is None:
+            return []
+        findings = _load_findings_doc(resolved)["findings"]
+        done = distilled_finding_ids(run_dir=resolved) if skip_distilled else set()
+        merged: list[dict[str, Any]] = []
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            if not (
+                finding.get("verified") is True or finding.get("status") == "verified"
+            ):
+                continue
+            finding_id = str(finding.get("id") or "").strip()
+            if not finding_id or finding_id in done:
+                continue
+            steps = finding.get("reproduction_steps")
+            if not isinstance(steps, list):
+                steps = []
+            merged.append(
+                {
+                    "finding_id": finding_id,
+                    "title": str(finding.get("title") or "")[:240],
+                    "severity": str(finding.get("severity") or "info"),
+                    "vuln_type": str(finding.get("vuln_type") or "")[
+                        :DISTILL_VULN_TYPE_LIMIT
+                    ],
+                    "endpoint": str(finding.get("endpoint") or "")[
+                        :DISTILL_ENDPOINT_LIMIT
+                    ],
+                    "evidence": str(finding.get("evidence") or "")[
+                        :DISTILL_EVIDENCE_LIMIT
+                    ],
+                    "reproduction_steps": [
+                        str(step)[:500] for step in steps[:DISTILL_MAX_STEPS]
+                    ],
+                    "verified": True,
+                    "status": "verified",
+                    "source": "coop",
+                    "coop_run_dir": str(resolved),
+                    "path": str(resolved / "findings.json"),
+                }
+            )
+            if len(merged) >= DISTILL_MAX_FINDINGS:
+                break
+        return merged
+    except Exception:
+        return []
+
+
 def finish_executor(run_dir: Path | str, reason: str = "queue_exhausted") -> dict[str, Any]:
     run_dir = Path(run_dir)
     ensure_active_run(run_dir)
